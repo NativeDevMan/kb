@@ -109,6 +109,55 @@ jobs:
           cargo tree -i rmk-macro | tee /tmp/rmk-macro-tree.txt
           grep -F "rmk-battery-source/rmk-macro" /tmp/rmk-macro-tree.txt
 
+      - name: Adjust battery percentage scale
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Используем исходники RMK, уже скачанные предыдущим шагом.
+          battery = Path("rmk-battery-source/rmk/src/input_device/battery.rs")
+          text = battery.read_text()
+
+          marker = "        if val > 4755_i32 * measured / total {"
+          if text.count(marker) != 1:
+              raise SystemExit(
+                  "RMK battery code differs from expected; patch not applied"
+              )
+
+          start = text.index(marker)
+          end = text.index("\n    }\n}", start)
+
+          replacement = """\
+          // Шкала по наблюдениям пользователя:
+          // прежние 0%   -> примерно 40%
+          // прежние 85%  -> примерно 100%
+          //
+          // Преобразуем исходный ADC до ограничения старой шкалы.
+          let scaled_adc = val * total / measured;
+          let percent = (scaled_adc - 3658) * 100 / 992;
+          percent.clamp(0, 100) as u8"""
+
+          battery.write_text(text[:start] + replacement + text[end:])
+
+          # Подключаем изменённый RMK к сгенерированному проекту.
+          # Раздел [patch.crates-io] уже создан предыдущим шагом.
+          manifest = Path("rmk/Cargo.toml")
+          content = manifest.read_text()
+          if "[patch.crates-io]" not in content:
+              raise SystemExit("Expected existing [patch.crates-io] section")
+
+          with manifest.open("a") as f:
+              f.write(
+                  'rmk = { path = "../rmk-battery-source/rmk" }\n'
+                  'rmk-types = { path = "../rmk-battery-source/rmk-types" }\n'
+              )
+          PY
+
+          # Убедиться, что Cargo использует изменённый RMK.
+          cd rmk
+          cargo tree -i rmk | tee /tmp/rmk-tree.txt
+          grep -F "rmk-battery-source/rmk" /tmp/rmk-tree.txt
+
       - name: Enable split BLE connection subrating
         working-directory: ./rmk
         run: |
