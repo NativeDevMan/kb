@@ -113,70 +113,93 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import re
+          import hashlib
 
-          battery = Path("rmk-battery-source/rmk/src/input_device/battery.rs")
-          text = battery.read_text()
+          root = Path("rmk-battery-source")
+          battery = root / "rmk/src/input_device/battery.rs"
+          adc = root / "rmk/src/input_device/adc/nrf.rs"
 
-          # Убираем автоматическое переключение на делитель VDDH.
-          heuristic = re.compile(
-              r"(?m)^[ \t]*if 500 < val && val < 1000 \{"
-              r"\s*measured = 1;\s*total = 5;\s*\}[ \t]*\n"
+          def require_git_blob(path, expected):
+              data = path.read_bytes()
+              header = f"blob {len(data)}\0".encode()
+              actual = hashlib.sha1(header + data).hexdigest()
+              if actual != expected:
+                  raise SystemExit(
+                      f"Unexpected source {path}: {actual}; expected {expected}"
+                  )
+              return data.decode("utf-8")
+
+          text = require_git_blob(
+              battery, "19f20c99f2f47b48c49b6ecb474e0318a032e9ec"
           )
-          text, count = heuristic.subn("", text)
-          if count != 1:
-              raise SystemExit(
-                  f"Expected one divider heuristic, found {count}"
-              )
-
-          # Заменяем исходную шкалу процентов.
-          scale = re.compile(
-              r"(?m)^(?P<i>[ \t]*)if val > 4755_i32 \* measured / total \{"
-              r"\s*100_u8\s*\} else if val < 4055_i32 \* measured / total \{"
-              r"\s*0_u8\s*\} else \{"
-              r"\s*\(\(val \* total / measured - 4055\) / 7\) as u8\s*\}"
+          adc_text = require_git_blob(
+              adc, "0e82ce03c83e9af8a65e645758084cc6cbe0368c"
           )
 
-          def replace_scale(match):
-              i = match.group("i")
-              return (
-                  i + "let scaled_adc = val * total / measured;\n"
-                  + i + "let percent = (scaled_adc - 3460) * 100 / 1210;\n"
-                  + i + "percent.clamp(0, 100) as u8"
-              )
+          start_marker = (
+              "    fn get_battery_percent(&self, val: u16) -> u8 {"
+          )
+          end_marker = "\n    }\n}\n\nimpl BatteryProcessor"
 
-          text, count = scale.subn(replace_scale, text)
-          if count != 1:
-              raise SystemExit(
-                  f"Expected one original scale block, found {count}"
-              )
+          if text.count(start_marker) != 1 or text.count(end_marker) != 1:
+              raise SystemExit("Unexpected BatteryProcessor function layout")
 
-          battery.write_text(text)
+          start = text.index(start_marker)
+          end = text.index(end_marker, start) + len("\n    }")
 
-          # Подключаем изменённые исходники RMK.
+          replacement = """\
+              fn get_battery_percent(&self, val: u16) -> u8 {
+                  let measured = i64::from(self.adc_divider_measured);
+                  if measured == 0 {
+                      return 0;
+                  }
+
+                  let total = i64::from(self.adc_divider_total);
+                  let scaled_adc = i64::from(val) * total / measured;
+                  let percent = (scaled_adc - 3460) * 100 / 1210;
+                  percent.clamp(0, 100) as u8
+              }"""
+          text = text[:start] + replacement + text[end:]
+
+          old_adc = """\
+                              let battery_adc_value = buf[self.channel_state as usize] as u16;
+                              self.channel_state += 1;
+                              self.event_state += 1;
+                              return NrfAdcEvent::Battery(BatteryAdcEvent(battery_adc_value));"""
+          new_adc = """\
+                              let battery_adc_value = buf[self.channel_state as usize];
+                              self.channel_state += 1;
+                              self.event_state += 1;
+                              if battery_adc_value < 0 {
+                                  continue;
+                              }
+                              return NrfAdcEvent::Battery(BatteryAdcEvent(battery_adc_value as u16));"""
+
+          if adc_text.count(old_adc) != 1:
+              raise SystemExit("Unexpected nRF battery ADC block")
+          adc_text = adc_text.replace(old_adc, new_adc, 1)
+
           manifest = Path("rmk/Cargo.toml")
           content = manifest.read_text()
-          headers = list(re.finditer(
-              r"(?m)^\[patch\.crates-io\][ \t]*(?:#.*)?$", content
-          ))
-          if len(headers) != 1:
-              raise SystemExit(
-                  "Expected exactly one [patch.crates-io] table"
-              )
 
-          start = headers[0].end()
-          next_table = re.search(r"(?m)^\s*\[", content[start:])
-          end = start + next_table.start() if next_table else len(content)
-          section = content[start:end]
+          header = "[patch.crates-io]"
+          if content.count(header) != 1:
+              raise SystemExit("Expected one [patch.crates-io] table")
 
-          if re.search(r"(?m)^[ \t]*(?:rmk|rmk-types)[ \t]*=", section):
+          section = content.split(header, 1)[1]
+          if "\n[" in section:
+              raise SystemExit("[patch.crates-io] is not the last table")
+          if "\nrmk =" in section or "\nrmk-types =" in section:
               raise SystemExit("rmk or rmk-types is already patched")
 
-          additions = (
-              '\nrmk = { path = "../rmk-battery-source/rmk" }'
-              '\nrmk-types = { path = "../rmk-battery-source/rmk-types" }'
-          )
-          manifest.write_text(content[:start] + additions + content[start:])
+          battery.write_text(text)
+          adc.write_text(adc_text)
+
+          with manifest.open("a") as f:
+              f.write(
+                  '\nrmk = { path = "../rmk-battery-source/rmk" }\n'
+                  'rmk-types = { path = "../rmk-battery-source/rmk-types" }\n'
+              )
           PY
 
           cd rmk
